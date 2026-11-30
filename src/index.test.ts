@@ -1,142 +1,113 @@
-import { describe, test, expect, afterEach } from "bun:test";
-import { z } from "zod";
+import { expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { call, exchange, INIT, INITIALIZED } from "./test-fixture";
 
-// --- Date/datetime validation ---
-describe("date schema", () => {
-	const schema = z.iso.date().max(30);
-	test("accepts valid YYYY-MM-DD dates", () => {
-		expect(schema.safeParse("2026-01-01").success).toBe(true);
-		expect(schema.safeParse("2026-12-31").success).toBe(true);
+async function invoke(name: string, args: object, options?: Parameters<typeof exchange>[2]) {
+	const [, reply] = await exchange([INIT, INITIALIZED, call(2, `ical__${name}`, args)], 2, options);
+	return reply.result;
+}
+
+test("search defaults to title and location, while calendar UID and note opt-in reach the helper", async () => {
+	const defaults = await invoke("search_events", { query: "München" });
+	expect(JSON.parse(defaults.content[0].text)).toEqual({
+		command: "search", args: ["München", "30", null, "false", null],
 	});
-	test("rejects non-conforming strings", () => {
-		expect(schema.safeParse("2026-1-1").success).toBe(false);
-		expect(schema.safeParse("01-01-2026").success).toBe(false);
-		expect(schema.safeParse("not-a-date").success).toBe(false);
-		expect(schema.safeParse("2026-01-01T00:00:00").success).toBe(false);
+	const selected = await invoke("search_events", {
+		query: "München", days_ahead: 7, include_notes: true, calendar_uid: "selected",
 	});
+	expect(JSON.parse(selected.content[0].text).args).toEqual([
+		"München", "7", null, "true", "selected",
+	]);
 });
 
-describe("datetime schema", () => {
-	const schema = z.iso.datetime({ offset: true, local: true }).max(30);
-	test("accepts valid ISO 8601 datetimes", () => {
-		expect(schema.safeParse("2026-05-01T10:00:00Z").success).toBe(true);
-		expect(schema.safeParse("2026-05-01T10:00:00+01:00").success).toBe(true);
-	});
-	test("accepts naive datetimes without an offset", () => {
-		expect(schema.safeParse("2026-05-01T10:00:00").success).toBe(true);
-	});
-	test("rejects date-only strings", () => {
-		expect(schema.safeParse("2026-05-01").success).toBe(false);
-	});
+test("Zod checks the registered schemas before invoking the helper", async () => {
+	const invalidDate = await invoke("list_events", { start_date: "2026-02-30" });
+	const invalidSearch = await invoke("search_events", { query: " " });
+	const oversizedNotes = await invoke("create_event", {
+		title: "Fixture",
+		start: "2026-05-01T10:00:00Z",
+		end: "2026-05-01T12:00:00Z",
+		notes: "a".repeat(5001),
+	}, { write: true });
+	expect(invalidDate.isError).toBe(true);
+	expect(invalidSearch.isError).toBe(true);
+	expect(oversizedNotes.isError).toBe(true);
 });
 
-// --- Zod schema validation ---
-describe("Input length limits", () => {
-	test("title max 500 chars", () => {
-		const schema = z.string().max(500);
-		expect(() => schema.parse("a".repeat(501))).toThrow();
-		expect(schema.parse("a".repeat(500))).toHaveLength(500);
-	});
-
-	test("location max 500 chars", () => {
-		const schema = z.string().max(500);
-		expect(() => schema.parse("x".repeat(501))).toThrow();
-	});
-
-	test("notes max 5000 chars", () => {
-		const schema = z.string().max(5000);
-		expect(() => schema.parse("n".repeat(5001))).toThrow();
-		expect(schema.parse("n".repeat(5000))).toHaveLength(5000);
-	});
-
-	test("event_id max 200 chars", () => {
-		const schema = z.string().max(200);
-		expect(() => schema.parse("i".repeat(201))).toThrow();
-	});
-
-	test("calendar max 200 chars", () => {
-		const schema = z.string().max(200);
-		expect(() => schema.parse("c".repeat(201))).toThrow();
-	});
-
-	test("query max 500 chars", () => {
-		const schema = z.string().max(500);
-		expect(() => schema.parse("q".repeat(501))).toThrow();
-	});
+test("create interprets timed input locally and preserves all-day civil dates", async () => {
+	const args = { title: "Fixture", start: "2026-05-01T10:00:00", end: "2026-05-02T10:00:00+14:00" };
+	const timed = await invoke("create_event", args, { write: true });
+	const allDay = await invoke("create_event", { ...args, all_day: true }, { write: true });
+	expect(JSON.parse(timed.content[0].text).args.slice(1, 3)).toEqual([
+		"2026-05-01T17:00:00.000Z", "2026-05-01T20:00:00.000Z",
+	]);
+	expect(JSON.parse(allDay.content[0].text).args.slice(1, 3)).toEqual(["2026-05-01", "2026-05-02"]);
 });
 
-describe("days_ahead bounds", () => {
-	const schema = z.number().int().min(1).max(365).optional();
-	test("accepts values in range", () => {
-		expect(schema.parse(1)).toBe(1);
-		expect(schema.parse(365)).toBe(365);
-		expect(schema.parse(30)).toBe(30);
-	});
-	test("rejects values out of range", () => {
-		expect(() => schema.parse(0)).toThrow();
-		expect(() => schema.parse(-1)).toThrow();
-		expect(() => schema.parse(366)).toThrow();
-	});
-	test("accepts undefined (optional)", () => {
-		expect(schema.parse(undefined)).toBeUndefined();
-	});
+test("update passes an explicit clear separately from omitted fields", async () => {
+	const result = await invoke("update_event", { event_id: "fixture", notes: "" }, { write: true });
+	expect(JSON.parse(result.content[0].text).args).toEqual(["fixture", null, null, null, null, "", null, null, null]);
 });
 
-// --- Write gate ---
-describe("assertWriteEnabled", () => {
-	const originalEnv = process.env.ICAL_ALLOW_WRITE;
+test("missing helpers and native failures return actionable tool errors without stderr", async () => {
+	const missing = await invoke("list_calendars", {}, { omitHelper: true });
+	const domainError = await invoke("get_event", { event_id: "fixture" });
+	const nativeError = await invoke("search_events", { query: "broken fixture" });
+	const large = await invoke("search_events", { query: "large fixture" });
+	for (const result of [missing, domainError, nativeError, large]) {
+		expect(result.isError).toBe(true);
+		expect(result.content[0].text).not.toContain("private");
+	}
+	expect(missing.content[0].text).toContain("bun run build");
+	expect(domainError.content[0].text).toContain("List events again");
+	expect(nativeError.content[0].text).toContain("bun run grant");
+	expect(large.content[0].text).toContain("shorter date range");
+});
 
-	afterEach(() => {
-		// Restore original env
-		if (originalEnv === undefined) {
-			delete process.env.ICAL_ALLOW_WRITE;
-		} else {
-			process.env.ICAL_ALLOW_WRITE = originalEnv;
-		}
-	});
+test("overlapping calls do not start another Calendar worker", async () => {
+	const [, ...results] = await exchange([
+		INIT, INITIALIZED,
+		call(2, "ical__search_events", { query: "slow fixture" }),
+		call(3, "ical__search_events", { query: "slow fixture" }),
+	], 3);
+	const [slow, rejected] = results.sort((a, b) => Number(Boolean(a.result.isError)) - Number(Boolean(b.result.isError)));
+	expect(slow.result.isError).not.toBe(true);
+	expect(rejected.result.isError).toBe(true);
+	expect(rejected.result.content[0].text).toContain("another request");
+});
 
-	test("throws when ICAL_ALLOW_WRITE is not set", () => {
-		delete process.env.ICAL_ALLOW_WRITE;
-		const WRITE_ENABLED = process.env.ICAL_ALLOW_WRITE === "true";
-		const assertWriteEnabled = () => {
-			if (!WRITE_ENABLED) {
-				throw new Error(
-					"Write operations are disabled. Set the ICAL_ALLOW_WRITE=true environment variable to enable create, update, and delete.",
-				);
+test("the helper deadline reports an unknown outcome without native diagnostics", async () => {
+	const result = await invoke("search_events", { query: "timeout fixture" }, { timeout: 18000 });
+	expect(result.isError).toBe(true);
+	expect(result.content[0].text).toContain("Check Calendar before retrying a write");
+}, 19000);
+
+test("cancelling a stdio request kills its worker and lets the next call run", async () => {
+	let pid: number | undefined;
+	const [, result] = await exchange([
+		INIT, INITIALIZED,
+		call(2, "ical__search_events", { query: "timeout fixture" }),
+		async (cwd: string) => {
+			const pidFile = join(cwd, "worker.pid");
+			for (let tries = 0; tries < 100 && !existsSync(pidFile); tries++) await Bun.sleep(10);
+			pid = Number(readFileSync(pidFile, "utf8"));
+			expect(pid).toBeGreaterThan(0);
+		},
+		{ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } },
+		async () => {
+			for (let tries = 0; tries < 100; tries++) {
+				try {
+					process.kill(pid!, 0);
+				} catch {
+					return;
+				}
+				await Bun.sleep(10);
 			}
-		};
-		expect(() => assertWriteEnabled()).toThrow("Write operations are disabled");
-	});
-
-	test("throws when ICAL_ALLOW_WRITE is 'false'", () => {
-		process.env.ICAL_ALLOW_WRITE = "false";
-		const WRITE_ENABLED = process.env.ICAL_ALLOW_WRITE === "true";
-		const assertWriteEnabled = () => {
-			if (!WRITE_ENABLED) throw new Error("Write operations are disabled.");
-		};
-		expect(() => assertWriteEnabled()).toThrow();
-	});
-
-	test("does not throw when ICAL_ALLOW_WRITE=true", () => {
-		process.env.ICAL_ALLOW_WRITE = "true";
-		const WRITE_ENABLED = process.env.ICAL_ALLOW_WRITE === "true";
-		const assertWriteEnabled = () => {
-			if (!WRITE_ENABLED) throw new Error("Write operations are disabled.");
-		};
-		expect(() => assertWriteEnabled()).not.toThrow();
-	});
-});
-
-// --- include_notes default ---
-describe("include_notes schema", () => {
-	const schema = z.boolean().optional().default(false);
-	test("defaults to false when not provided", () => {
-		expect(schema.parse(undefined)).toBe(false);
-	});
-	test("accepts explicit true", () => {
-		expect(schema.parse(true)).toBe(true);
-	});
-	test("accepts explicit false", () => {
-		expect(schema.parse(false)).toBe(false);
-	});
+			throw new Error("Cancelled helper is still running.");
+		},
+		call(3, "ical__list_calendars", {}),
+	], 2);
+	expect(result.id).toBe(3);
+	expect(result.result.content[0].text).toBe("[]");
 });

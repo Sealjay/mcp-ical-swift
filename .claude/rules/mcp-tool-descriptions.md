@@ -14,13 +14,13 @@ When writing or updating MCP tool descriptions in `src/index.ts`, follow these g
 3. **Reversibility** — how to undo: "Reversible via ical__delete_event using the returned event UID"
 4. **Return shape** — "Returns a text block containing the event UID and confirmation, or an error string"
 5. **When to use vs alternatives** — "Use ical__list_events for a date range; use ical__search_events when matching by keyword across upcoming events"
-6. **Prerequisites** — call out gating env vars or permissions: "Requires ICAL_ALLOW_WRITE=true; the host process must also have macOS Calendar access granted to the parent application"
+6. **Prerequisites** — call out gating env vars or permissions: "Requires ICAL_ALLOW_WRITE=true; the Swift helper needs macOS Calendar access"
 
 ## Required in parameter descriptions
 
-1. **Which identifier and where it comes from** — for `event_id`, say "Event UID as returned by ical__list_events or ical__search_events" rather than just "Event UID". For `calendar`, clarify it is the human-readable calendar name (as shown by ical__list_calendars), not an EventKit calendar identifier — name collisions across accounts are possible.
+1. **Which identifier and where it comes from** — for `event_id`, say "Event UID as returned by ical__list_events or ical__search_events" rather than just "Event UID". For `calendar`, use the unique human-readable name shown by ical__list_calendars. Use calendar_uid from that tool when names collide. For recurring events, pass the occurrence object returned with the event UID.
 2. **Date and time format constraints** — `start_date` / `end_date` are `YYYY-MM-DD` (date-only). `start` / `end` are ISO 8601 datetimes (e.g. `2026-05-01T10:00:00Z`). State the timezone behaviour: naive datetimes are interpreted in the system's local timezone by EventKit; pass an explicit offset or `Z` to be unambiguous.
-3. **All-day semantics** — when `all_day` is true, the time component of `start`/`end` is ignored and the event spans whole days in the calendar's local timezone.
+3. **All-day semantics** — when `all_day` is true, use the dates written in `start` and `end` as local days, with an exclusive end date.
 4. **Constraints** — mention valid ranges, max lengths, and enum values (e.g. `days_ahead` is 1–365, defaults to 30).
 5. **Defaults** — state default values for optional params (e.g. `include_notes` defaults to false to avoid leaking meeting PINs from event notes).
 
