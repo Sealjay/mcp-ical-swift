@@ -12,7 +12,7 @@ and will work with you on a fix before any public disclosure.
 
 The following areas are in scope for security reports against this project:
 
-- Tool input validation (date strings, event IDs, calendar names passed to the Swift binary)
+- Tool input validation (date strings, event IDs, calendar names sent to the Swift helper)
 - JSON output construction in the Swift binary
 - EventKit data access and exposure (calendar data, event notes)
 - Write gate (`ICAL_ALLOW_WRITE`) bypass
@@ -29,10 +29,11 @@ The following should be reported to their respective maintainers:
 
 ## Data Handling
 
-This server accesses **all calendars** on the host system by default. Event notes are opt-in
-per-request (`include_notes: true`) and may contain sensitive information. Write operations
-(create, update, delete) are gated behind the `ICAL_ALLOW_WRITE=true` environment variable
-(off by default).
+EventKit requires macOS Full Access even for reads. The server queries all calendars unless
+the caller selects one. Notes are searched and returned only when the request sets
+`include_notes: true`. The server exposes write tools only when it starts with
+`ICAL_ALLOW_WRITE=true`. This setting applies to the MCP interface. The local Swift
+helper runs with the macOS permissions of its own Calendar grant.
 
 Users should be mindful of this when granting calendar access and when connecting the server
 to an MCP client.
